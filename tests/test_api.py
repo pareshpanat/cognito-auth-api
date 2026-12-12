@@ -466,3 +466,73 @@ def test_account_errors_stay_hidden_but_are_logged(client, fake, caplog, path, f
     assert client.post(path, json={"email": EMAIL}).status_code == 200
     assert "UserNotFoundException" in caplog.text
     assert EMAIL not in caplog.text
+
+
+# --------------------------- social login CSRF ---------------------------- #
+def fake_tokens(monkeypatch):
+    monkeypatch.setattr(social, "exchange_code", lambda *a: {"access_token": "a", "id_token": ID_TOKEN})
+
+
+def test_social_login_sets_a_protected_cookie(client):
+    r = client.get("/auth/social/login", params={"redirect_uri": REDIRECT})
+    cookie = r.headers["set-cookie"]
+    assert cookie.startswith("__Host-oauth-")
+    for flag in ("HttpOnly", "Secure", "SameSite=Lax", "Path=/", "Max-Age=600"):
+        assert flag in cookie
+
+
+def test_callback_from_another_browser_is_rejected(client, monkeypatch):
+    """Login CSRF: the attacker starts a login and sends the callback link to a victim."""
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    state = start_social(client)
+    victim = TestClient(main.app)
+    assert victim.get("/auth/social/callback", params={"code": "c", "state": state}).status_code == 400
+
+
+def test_callback_with_the_wrong_cookie_value_is_rejected(client, monkeypatch):
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    state = start_social(client)
+    r = client.get(
+        "/auth/social/callback",
+        params={"code": "c", "state": state},
+        headers={"cookie": f"__Host-oauth-{state}=forged"},
+    )
+    assert r.status_code == 400
+
+
+def test_two_logins_in_one_browser_both_complete(client, monkeypatch):
+    fake_tokens(monkeypatch)
+    first, second = start_social(client), start_social(client)
+    for state in (first, second):
+        r = client.get("/auth/social/callback", params={"code": "c", "state": state})
+        assert r.status_code == 200
+        assert "Max-Age=0" in r.headers["set-cookie"]   # cookie is removed once used
+
+
+def test_cookie_can_be_made_usable_over_plain_http(monkeypatch):
+    monkeypatch.setenv("COOKIE_SECURE", "false")
+    get_settings.cache_clear()
+    dev = TestClient(main.create_app())
+    cookie = dev.get("/auth/social/login", params={"redirect_uri": REDIRECT}).headers["set-cookie"]
+    assert cookie.startswith("oauth-")
+    assert "Secure" not in cookie
+
+
+def test_allowed_origins_may_send_credentials(client):
+    r = client.get("/openapi.json", headers={"origin": "https://app.test"})
+    assert r.headers.get("access-control-allow-credentials") == "true"
+
+
+# ----------------------------- per-email limit ---------------------------- #
+def test_otp_codes_are_limited_per_email(fake, monkeypatch):
+    monkeypatch.setenv("OTP_MAX_SENDS", "2")
+    get_settings.cache_clear()
+    limited = TestClient(main.create_app())
+    fake.set("start_otp_login", {"session": "s", "username": "u", "hint": None})
+
+    def start(email):
+        return limited.post("/auth/otp/start", json={"email": email}).status_code
+
+    assert [start(EMAIL), start(EMAIL.upper()), start(EMAIL)] == [200, 200, 429]
+    assert start("grace@example.com") == 200            # other emails are unaffected
+    assert len(fake.called("start_otp_login")) == 3     # the refused request never reached Cognito

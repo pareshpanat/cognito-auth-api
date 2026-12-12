@@ -1,0 +1,2 @@
+# Shell and Docker read this file line by line, so keep LF endings on Windows too.
+.env.example text eol=lf

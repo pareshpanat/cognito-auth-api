@@ -7,13 +7,17 @@ Design notes
 * Cognito errors become generic HTTP errors (see ``errors.py``).
 * Endpoints that could reveal whether an email is registered (OTP start, forgot
   password) return the same response either way.
+* Social login is tied to the browser that started it: ``/auth/social/login``
+  sets a cookie that ``/auth/social/callback`` requires (stops login CSRF).
 * Run with:  ``cheema dev app.main:app``
 """
 
 from __future__ import annotations
 
 import asyncio
+import hmac
 import logging
+import secrets
 from collections.abc import Callable
 from typing import Any
 
@@ -26,9 +30,11 @@ from cheema import (
     Depends,
     Header,
     HTTPError,
+    JSONResponse,
     Model,
     Query,
     RateLimitMiddleware,
+    Request,
     RequestIDMiddleware,
     TrustedHostMiddleware,
     field,
@@ -37,6 +43,7 @@ from cheema import (
 from . import cognito_service as svc
 from . import jwt_verifier, social
 from .config import get_settings
+from .email_limiter import EmailLimiter
 from .errors import error_code, to_http_error
 from .pending_logins import PendingLoginStore
 
@@ -185,6 +192,14 @@ async def current_user(token: str = Depends(bearer_token)) -> dict[str, Any]:
 # --------------------------------------------------------------------------- #
 def create_app() -> Cheema:
     settings = get_settings()
+    otp_limiter = EmailLimiter(settings.otp_max_sends, settings.otp_window_seconds)
+    # "__Host-" stops other subdomains from planting the cookie; it needs Secure.
+    cookie_prefix = "__Host-oauth-" if settings.cookie_secure else "oauth-"
+    cookie_flags = "; Path=/; HttpOnly; SameSite=Lax" + ("; Secure" if settings.cookie_secure else "")
+
+    def binding_cookie(state: str, value: str, max_age: int) -> tuple[bytes, bytes]:
+        # One cookie per login attempt, so two open tabs do not overwrite each other.
+        return (b"set-cookie", f"{cookie_prefix}{state}={value}; Max-Age={max_age}{cookie_flags}".encode())
     api = Cheema(
         title="Cognito Auth API",
         version="1.0.0",
@@ -203,6 +218,8 @@ def create_app() -> Cheema:
                 allow_origins=list(settings.cors_origins),
                 allow_methods=["GET", "POST"],
                 allow_headers=["authorization", "content-type"],
+                # Lets an allowed front-end send the social-login cookie.
+                allow_credentials="*" not in settings.cors_origins,
             )
         )
 
@@ -245,6 +262,9 @@ def create_app() -> Cheema:
     # ---- passwordless OTP ------------------------------------------------ #
     @api.post("/auth/otp/start", tags=["otp"])
     async def otp_start(body: EmailIn):
+        # Checked before calling Cognito, so known and unknown emails behave alike.
+        if not otp_limiter.allow(body.email):
+            raise HTTPError(429, "Too many codes requested for this email, try again later")
         started = await run_without_revealing_account(svc.start_otp_login, body.email)
         # Same shape whether or not the account exists.
         return started or {"session": None, "username": None, "hint": "If the account exists, a code was sent."}
@@ -270,19 +290,29 @@ def create_app() -> Cheema:
             data = social.build_login_url(redirect_uri, provider)
         except ValueError:
             raise HTTPError(400, "Unsupported identity provider") from None
+        binding = secrets.token_urlsafe(32)
         pending_logins.put(
             data["state"],
-            {"verifier": data["code_verifier"], "redirect_uri": redirect_uri},
+            {"verifier": data["code_verifier"], "redirect_uri": redirect_uri, "binding": binding},
         )
-        return {"url": data["url"]}
+        return JSONResponse(
+            {"url": data["url"]},
+            headers=[binding_cookie(data["state"], binding, 600), (b"cache-control", b"no-store")],
+        )
 
     @api.get("/auth/social/callback", tags=["social"])
     async def social_callback(
+        request: Request,
         code: str = Query(required=True),
         state: str = Query(required=True),
     ):
         pending = pending_logins.pop(state)   # one-time use, expires after 10 minutes
         if pending is None:
+            raise HTTPError(400, "Invalid or expired login state")
+        # The state alone proves nothing: an attacker can start a login and send the
+        # callback link to someone else. Require the cookie set on the starting browser.
+        cookie = request.cookies.get(f"{cookie_prefix}{state}", "")
+        if not hmac.compare_digest(cookie.encode(), pending["binding"].encode()):
             raise HTTPError(400, "Invalid or expired login state")
         try:
             tokens = await asyncio.to_thread(
@@ -293,7 +323,10 @@ def create_app() -> Cheema:
         # /auth/refresh needs the internal username. The ID token came straight
         # from Cognito over TLS, as in token_response().
         claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
-        return {**tokens, "username": claims.get("cognito:username")}
+        return JSONResponse(
+            {**tokens, "username": claims.get("cognito:username")},
+            headers=[binding_cookie(state, "", 0), (b"cache-control", b"no-store")],
+        )
 
     # ---- password reset -------------------------------------------------- #
     @api.post("/auth/forgot-password", tags=["password"])

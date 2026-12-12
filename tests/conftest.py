@@ -18,6 +18,7 @@ os.environ.update(
     ALLOWED_REDIRECT_URIS="https://app.test/callback",
     CORS_ORIGINS="https://app.test",
     RATE_LIMIT_PER_MINUTE="100000",
+    OTP_MAX_SENDS="100000",
 )
 
 import boto3  # noqa: E402
