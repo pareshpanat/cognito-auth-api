@@ -1,0 +1,4 @@
+boto3>=1.35
+py-cheema-api[server]>=1.0.4
+PyJWT[crypto]>=2.8
+requests>=2.31
