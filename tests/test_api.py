@@ -536,3 +536,133 @@ def test_otp_codes_are_limited_per_email(fake, monkeypatch):
     assert [start(EMAIL), start(EMAIL.upper()), start(EMAIL)] == [200, 200, 429]
     assert start("grace@example.com") == 200            # other emails are unaffected
     assert len(fake.called("start_otp_login")) == 3     # the refused request never reached Cognito
+
+
+# ------------------------------ mobile clients ------------------------------ #
+NATIVE_REDIRECT = "myapp://auth/callback"
+
+
+def native_login(client, redirect=NATIVE_REDIRECT, **params):
+    r = client.get("/auth/social/login", params={"redirect_uri": redirect, "client": "native", **params})
+    assert r.status_code == 200
+    state = dict(p.split("=", 1) for p in r.json()["url"].split("?", 1)[1].split("&"))["state"]
+    return r, state
+
+
+def test_native_login_returns_the_binding_instead_of_a_cookie(client):
+    r, _ = native_login(client)
+    assert r.json()["login_binding"]
+    assert "set-cookie" not in r.headers
+    assert r.headers["cache-control"] == "no-store"
+
+
+def test_native_login_accepts_a_custom_scheme_redirect_and_encodes_it(client):
+    r, _ = native_login(client)
+    assert "redirect_uri=myapp%3A%2F%2Fauth%2Fcallback" in r.json()["url"]
+
+
+def test_native_callback_completes_with_the_binding_header(client, monkeypatch):
+    seen = {}
+
+    def fake_exchange(code, redirect_uri, verifier):
+        seen["redirect_uri"] = redirect_uri
+        return {"access_token": "a", "id_token": ID_TOKEN, "refresh_token": "r"}
+
+    monkeypatch.setattr(social, "exchange_code", fake_exchange)
+    r, state = native_login(client)
+    done = client.get(
+        "/auth/social/callback",
+        params={"code": "c", "state": state},
+        headers={"x-login-binding": r.json()["login_binding"]},
+    )
+    assert done.status_code == 200
+    assert done.json()["username"] == "uuid-1"
+    assert seen["redirect_uri"] == NATIVE_REDIRECT
+    assert "set-cookie" not in done.headers
+
+
+def test_native_callback_without_the_binding_is_rejected(client, monkeypatch):
+    """Login CSRF against an app: a link carrying someone else's state and code."""
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    _, state = native_login(client)
+    assert client.get("/auth/social/callback", params={"code": "c", "state": state}).status_code == 400
+
+
+def test_native_callback_with_the_wrong_binding_is_rejected(client, monkeypatch):
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    _, state = native_login(client)
+    r = client.get(
+        "/auth/social/callback", params={"code": "c", "state": state}, headers={"x-login-binding": "forged"}
+    )
+    assert r.status_code == 400
+
+
+def test_a_web_login_cannot_be_completed_with_the_native_header(client, monkeypatch):
+    """No downgrade: only flows started with client=native accept the header."""
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    state = start_social(client)
+    secret = main.pending_logins._items[state][1]["binding"]
+    other_device = TestClient(main.app)   # a fresh client: no cookie from the login above
+    r = other_device.get(
+        "/auth/social/callback", params={"code": "c", "state": state}, headers={"x-login-binding": secret}
+    )
+    assert r.status_code == 400
+
+
+def test_a_native_login_cannot_be_completed_with_a_cookie(client, monkeypatch):
+    monkeypatch.setattr(social, "exchange_code", lambda *a: pytest.fail("must not exchange"))
+    native, state = native_login(client)
+    secret = native.json()["login_binding"]
+    r = TestClient(main.app).get(
+        "/auth/social/callback",
+        params={"code": "c", "state": state},
+        headers={"cookie": f"__Host-oauth-{state}={secret}"},
+    )
+    assert r.status_code == 400
+
+
+def test_native_login_still_enforces_the_redirect_allow_list(client):
+    r = client.get(
+        "/auth/social/login", params={"redirect_uri": "evilapp://callback", "client": "native"}
+    )
+    assert r.status_code == 400
+
+
+def test_unknown_client_kinds_are_rejected(client):
+    r = client.get("/auth/social/login", params={"redirect_uri": REDIRECT, "client": "desktop"})
+    assert r.status_code == 400
+
+
+def test_apple_is_a_supported_social_provider(client):
+    r = client.get("/auth/social/login", params={"redirect_uri": REDIRECT, "provider": "SignInWithApple"})
+    assert r.status_code == 200
+    assert "identity_provider=SignInWithApple" in r.json()["url"]
+
+
+def rotation_client(monkeypatch, on):
+    monkeypatch.setenv("REFRESH_TOKEN_ROTATION", "true" if on else "false")
+    get_settings.cache_clear()
+    return TestClient(main.create_app())
+
+
+def test_refresh_with_rotation_needs_no_username_and_returns_the_new_refresh_token(monkeypatch, fake):
+    rotated = {**TOKENS, "RefreshToken": "refresh-2"}
+    fake.set("refresh_tokens", {"AuthenticationResult": rotated})
+    r = rotation_client(monkeypatch, on=True).post("/auth/refresh", json={"refresh_token": "refresh-1"})
+    assert r.status_code == 200
+    assert r.json()["refresh_token"] == "refresh-2"
+    assert fake.called("refresh_tokens") == [(None, "refresh-1")]
+
+
+def test_refresh_without_rotation_still_requires_the_username(monkeypatch, fake):
+    fake.set("refresh_tokens", {"AuthenticationResult": TOKENS})
+    r = rotation_client(monkeypatch, on=False).post("/auth/refresh", json={"refresh_token": "refresh-1"})
+    assert r.status_code == 400
+    assert fake.called("refresh_tokens") == []
+
+
+def test_replaying_a_rotated_out_refresh_token_is_a_401(monkeypatch, fake):
+    fake.set("refresh_tokens", raises=client_error("RefreshTokenReuseException"))
+    r = rotation_client(monkeypatch, on=True).post("/auth/refresh", json={"refresh_token": "old"})
+    assert r.status_code == 401
+    assert "aws internal detail" not in r.text

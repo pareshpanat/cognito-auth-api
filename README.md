@@ -13,6 +13,7 @@ A ready-to-run authentication backend built on **Amazon Cognito** with **boto3**
 - [AWS setup](#aws-setup)
 - [Configuration](#configuration)
 - [Using the API](#using-the-api)
+- [Mobile apps](#mobile-apps)
 - [Endpoints and errors](#endpoints-and-errors)
 - [Security design](#security-design)
 - [Known limitations](#known-limitations)
@@ -26,10 +27,11 @@ A ready-to-run authentication backend built on **Amazon Cognito** with **boto3**
 |---|---|
 | Sign-up, email confirmation, login, refresh, logout, password reset | Cognito user pool and the `cognito-idp` API |
 | MFA with an authenticator app (TOTP) | `SOFTWARE_TOKEN_MFA` challenge and enrolment endpoints |
-| Social login with Google (OIDC) | Cognito Hosted UI, authorization-code flow with PKCE |
+| Social login with Google (OIDC) and Sign in with Apple | Cognito Hosted UI, authorization-code flow with PKCE; browser and native-app modes |
 | Passwordless login with an emailed code | Cognito custom-auth challenge: three Lambda triggers and SES |
 | Welcome email on registration | Post Confirmation Lambda trigger and SES |
 | Protected routes | Access tokens verified locally against the pool's public keys |
+| Refresh token rotation (optional) | A new refresh token on every refresh; a replayed old one is refused |
 
 ## Architecture
 
@@ -54,6 +56,7 @@ app/
   social.py            PKCE, Hosted UI login URL, code exchange
   pending_logins.py    single-use, expiring store for in-flight social logins
   email_limiter.py     per-email limit on one-time codes
+  client_ip.py         real client address behind a load balancer, for rate limiting
   errors.py            Cognito error code -> HTTP status
   config.py            settings from environment variables
 lambdas/
@@ -104,11 +107,13 @@ The identity running these commands needs permission to manage Cognito user pool
 python -m scripts.provision --region $AWS_REGION pool --name my-app-users
 # prints USER_POOL_ID
 
-python -m scripts.provision --region $AWS_REGION client --pool-id <POOL_ID>
+python -m scripts.provision --region $AWS_REGION client --pool-id <POOL_ID> --rotate-refresh-tokens
 # prints COGNITO_CLIENT_ID and COGNITO_CLIENT_SECRET - keep the secret private
 
 python -m scripts.provision --region $AWS_REGION domain --pool-id <POOL_ID> --prefix <DOMAIN_PREFIX>
 ```
+
+`--rotate-refresh-tokens` is recommended for mobile apps: every refresh issues a new refresh token and retires the old one, so a stolen token stops working as soon as the real app refreshes. Cognito does not allow the older `REFRESH_TOKEN_AUTH` flow on such a client, so also set `REFRESH_TOKEN_ROTATION=true` on the API (see [Configuration](#configuration)). Leave both off to keep the simpler behaviour. The two settings must match.
 
 The domain prefix must be unique in the region and cannot contain `aws`, `amazon` or `cognito`.
 
@@ -171,7 +176,26 @@ python -m scripts.provision --region $AWS_REGION social --pool-id <POOL_ID> --cl
     --logout https://app.example.com/
 ```
 
-Repeat `--callback` for each redirect URI, and list them all each time you run it.
+Repeat `--callback` for each redirect URI, and list them all each time you run it. A mobile app's custom-scheme or app-link URI (for example `myapp://auth/callback`) goes here too; see [Mobile apps](#mobile-apps).
+
+### 5b. Sign in with Apple (optional)
+
+The App Store requires this if your iOS app offers other social logins.
+
+1. In the Apple developer portal, create a **Services ID** and a **Sign in with Apple key** (a `.p8` file), and note your Team ID and Key ID.
+2. Add the Services ID's return URL: `https://<DOMAIN_PREFIX>.auth.<REGION>.amazoncognito.com/oauth2/idpresponse`
+3. Register the provider and enable both providers on the app client:
+
+```bash
+python -m scripts.provision --region $AWS_REGION apple --pool-id <POOL_ID> \
+    --services-id <SERVICES_ID> --team-id <TEAM_ID> --key-id <KEY_ID> --private-key-file AuthKey_<KEY_ID>.p8
+
+python -m scripts.provision --region $AWS_REGION social --pool-id <POOL_ID> --client-id <APP_CLIENT_ID> \
+    --callback https://app.example.com/auth/callback --callback myapp://auth/callback \
+    --provider GoogleOIDC --provider SignInWithApple
+```
+
+Apple sends the user's name only the first time they sign in to an app, and users can hide their email behind a private relay address. Then call `/auth/social/login?provider=SignInWithApple&...`.
 
 ### 6. Run the API
 
@@ -206,6 +230,8 @@ cheema dev app.main:app
 | `OTP_MAX_SENDS` | no | `5` | One-time codes per email per window |
 | `OTP_WINDOW_SECONDS` | no | `3600` | Length of that window |
 | `COOKIE_SECURE` | no | `true` | Send the social-login cookie over HTTPS only |
+| `TRUSTED_PROXY_HOPS` | behind a proxy | `0` | How many of your proxies sit in front of the API (1 for one load balancer). The rate limit then counts the real client; 0 ignores `X-Forwarded-For` |
+| `REFRESH_TOKEN_ROTATION` | no | `false` | Must match the app client: `true` if it was created with `--rotate-refresh-tokens` |
 | `APP_ENV` | no | `dev` | `prod` turns the interactive docs off |
 | `ENABLE_DOCS` | no | on unless `prod` | Force `/docs` on or off |
 
@@ -257,6 +283,7 @@ curl $API/me -H "authorization: Bearer $ACCESS_TOKEN"
 
 curl -X POST $API/auth/refresh -H 'content-type: application/json' \
   -d '{"username":"<USERNAME>","refresh_token":"<REFRESH_TOKEN>"}'
+# with rotation on, send only the refresh token, and store the new one from the reply
 
 curl -X POST $API/auth/logout -H "authorization: Bearer $ACCESS_TOKEN"
 ```
@@ -319,6 +346,35 @@ For this to work:
 
 **Trying it locally without a front end:** use `http://localhost:8000/auth/social/callback` as the redirect URI (in `ALLOWED_REDIRECT_URIS` and `--callback`), set `COOKIE_SECURE=false`, open `http://localhost:8000/auth/social/login?redirect_uri=http://localhost:8000/auth/social/callback` in a browser, then visit the returned `url`.
 
+## Mobile apps
+
+Every JSON endpoint works from a native app: they use Bearer tokens, not cookies, and the client secret never leaves your server. Store the refresh token in the iOS Keychain or Android Keystore, never in plain preferences, and send it only to `/auth/refresh`.
+
+### Social login from a native app
+
+Browsers prove they started a login with an `HttpOnly` cookie. A native app has no such cookie jar to rely on, so it asks for native mode and keeps a secret itself:
+
+```text
+1. App  -> API      GET  /auth/social/login?redirect_uri=myapp://auth/callback&client=native
+                    <-   { "url": "...", "login_binding": "<secret>" }      (keep the secret in memory)
+2. App  -> system browser   open "url"  (ASWebAuthenticationSession on iOS, Custom Tabs on Android)
+3. Cognito redirects to myapp://auth/callback?code=...&state=...           (the OS hands it to the app)
+4. App  -> API      GET  /auth/social/callback?code=...&state=...
+                    header  X-Login-Binding: <secret>
+                    <-   tokens
+```
+
+- Use the **system browser**, not an embedded web view: Google blocks sign-in inside web views.
+- Register the redirect URI exactly as written in `ALLOWED_REDIRECT_URIS` and as a callback URL on the app client. Prefer an HTTPS app link (iOS Universal Link, Android App Link) over a custom scheme where you can, because another app can register the same custom scheme.
+- A login started with `client=native` can only be finished with the header, and a browser login can only be finished with its cookie, so neither can be used to take over the other. An attacker who sends the app a link with their own `code` and `state` fails because they do not have the app's secret.
+- Native-mode responses are marked `no-store`. Do not log the `login_binding` value.
+
+### Other things to know
+
+- **Rate limiting** counts requests per client IP and path. Phones on one mobile network often share an address, so raise `RATE_LIMIT_PER_MINUTE` if real users hit 429, and set `TRUSTED_PROXY_HOPS` behind a load balancer.
+- **Logging out** a password user signs them out everywhere. For social-login users it does not work yet (see [Known limitations](#known-limitations)); delete the stored tokens on the device.
+- **Not included:** Cognito remembered-device tracking, app attestation (Play Integrity, App Attest) and biometric unlock. Biometrics are done in the app by protecting the stored refresh token with Face ID or fingerprint.
+
 ## Endpoints and errors
 
 | Method | Path | Auth | Body or query |
@@ -328,12 +384,12 @@ For this to work:
 | POST | `/auth/resend-code` | – | `email` |
 | POST | `/auth/login` | – | `email`, `password` |
 | POST | `/auth/mfa/verify` | – | `username`, `session`, `code` |
-| POST | `/auth/refresh` | – | `username`, `refresh_token` |
+| POST | `/auth/refresh` | – | `refresh_token`, and `username` unless rotation is on |
 | POST | `/auth/logout` | Bearer | signs out on all devices |
 | POST | `/auth/otp/start` | – | `email` |
 | POST | `/auth/otp/verify` | – | `username`, `session`, `otp` |
-| GET | `/auth/social/login` | – | `redirect_uri` |
-| GET | `/auth/social/callback` | cookie | `code`, `state` |
+| GET | `/auth/social/login` | – | `redirect_uri`, optional `provider`, `client` (`web` or `native`) |
+| GET | `/auth/social/callback` | cookie, or `X-Login-Binding` for native | `code`, `state` |
 | POST | `/auth/forgot-password` | – | `email` |
 | POST | `/auth/reset-password` | – | `email`, `code`, `new_password` |
 | GET | `/me` | Bearer | |
@@ -343,7 +399,7 @@ For this to work:
 | Status | Meaning |
 |---|---|
 | 400 | Bad code, weak password, disallowed redirect URI, or invalid social-login state |
-| 401 | Wrong credentials, or an invalid or expired token or session |
+| 401 | Wrong credentials, an invalid or expired token or session, or a refresh token that rotation already used |
 | 403 | Email not confirmed yet |
 | 409 | Account already exists |
 | 422 | Request body failed validation |
@@ -354,7 +410,9 @@ For this to work:
 
 - **Secrets:** the client secret stays on the server; `.env` is ignored by git and left out of the Docker image.
 - **Tokens:** signature (RS256 only), issuer, expiry, `token_use=access` and `client_id` are all checked, so ID tokens and other apps' tokens are rejected.
-- **Social login:** PKCE, a single-use `state` that expires in 10 minutes, an allow-list of redirect URIs, and an `HttpOnly` cookie that ties the flow to one browser (stops login CSRF).
+- **Social login:** PKCE, a single-use `state` that expires in 10 minutes, an allow-list of redirect URIs, and a secret that ties the flow to whoever started it (an `HttpOnly` cookie for browsers, the `X-Login-Binding` header for native apps), which stops login CSRF.
+- **Refresh tokens:** with rotation on, each refresh retires the old token, so a stolen one is refused once the real app has refreshed.
+- **Rate-limit identity:** `X-Forwarded-For` is read only as far as `TRUSTED_PROXY_HOPS` says, counting from the right, because everything to its left is written by the client and can be forged.
 - **One-time codes:** generated with `secrets`, compared in constant time, expire after 5 minutes, at most 3 guesses per code and a limited number of codes per email.
 - **Account privacy:** forgot-password, resend-code and OTP start answer the same way for known and unknown emails (see the limitations below).
 - **Errors:** clients get generic messages; logs record Cognito error codes, not messages.
@@ -368,7 +426,8 @@ Review these before using the API in production.
 - **Code-limit lockout:** someone who knows an email address can use up its codes for the window. Password login still works.
 - **Sign-up reveals registered emails:** `/auth/signup` answers 409 for an existing account.
 - **OTP start may reveal them too:** the returned `username` may differ between known and unknown emails. Not checked against a real pool.
-- **Rate limiting** is per IP address and path. Behind a load balancer or proxy, all users can end up sharing one limit.
+- **Rate limiting** is per client IP and path, held in one process. Set `TRUSTED_PROXY_HOPS` behind a load balancer, or all users share one limit. Phones on one carrier network can also share an address.
+- **Refresh rotation is off by default**, to keep existing pools working. Turn it on at both ends, as described in the AWS setup.
 - **Social-login users:** their access tokens do not carry the `aws.cognito.signin.user.admin` scope, so `/auth/logout` and the TOTP endpoints are expected to fail for them.
 - **Separate accounts:** a Google sign-in and a password sign-up with the same email create two users. Link them with a Pre Sign-up trigger and `AdminLinkProviderForUser`.
 - **Revoked tokens:** tokens are verified locally, so a signed-out access token works until it expires (60 minutes). Shorten `AccessTokenValidity` if that matters.
@@ -396,6 +455,8 @@ Before going live:
 | No one-time code arrives | SES sandbox recipients must be verified; see the Lambda logs in CloudWatch |
 | Social callback returns 400 | The cookie is missing: same browser, `credentials: "include"`, same site, not older than 10 minutes, and `COOKIE_SECURE=false` on plain `http://localhost` |
 | `redirect_uri is not allowed` | Add the exact URI to `ALLOWED_REDIRECT_URIS` |
+| Native social callback returns 400 | The login was started without `client=native`, `X-Login-Binding` is missing or from another login, or the `state` is older than 10 minutes |
+| `/auth/refresh` returns 400 or 401 | `REFRESH_TOKEN_ROTATION` does not match the app client, or the refresh token was already used |
 
 ## Development
 

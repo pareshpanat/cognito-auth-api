@@ -87,7 +87,7 @@ def test_exchange_code_posts_the_code_and_verifier_with_client_basic_auth(monkey
         "redirect_uri": "https://app.test/callback",
         "code_verifier": "the-verifier",
     }
-    assert captured["auth"] == ("test-client-id", "test-client-secret")
+    assert captured["auth"] == ("test-client-id", "test-client-secret-0123456789")
     assert captured["timeout"] == 10
     assert tokens["access_token"] == "a"
 
@@ -97,3 +97,9 @@ def test_exchange_code_propagates_http_errors(monkeypatch):
     monkeypatch.setattr(social.requests, "post", lambda url, **kw: FakeResponse(error=error))
     with pytest.raises(requests.HTTPError):
         social.exchange_code("bad", "https://app.test/callback", "v")
+
+
+def test_apple_login_url_names_the_apple_identity_provider():
+    url = social.build_login_url("myapp://auth/callback", "SignInWithApple")["url"]
+    assert "identity_provider=SignInWithApple" in url
+    assert "redirect_uri=myapp%3A%2F%2Fauth%2Fcallback" in url

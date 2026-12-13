@@ -7,8 +7,10 @@ Design notes
 * Cognito errors become generic HTTP errors (see ``errors.py``).
 * Endpoints that could reveal whether an email is registered (OTP start, forgot
   password) return the same response either way.
-* Social login is tied to the browser that started it: ``/auth/social/login``
-  sets a cookie that ``/auth/social/callback`` requires (stops login CSRF).
+* Social login is tied to whoever started it: ``/auth/social/login`` sets a cookie
+  that ``/auth/social/callback`` requires (stops login CSRF). Native apps pass
+  ``?client=native`` instead and send the returned ``login_binding`` back in the
+  ``X-Login-Binding`` header.
 * Run with:  ``cheema dev app.main:app``
 """
 
@@ -42,6 +44,7 @@ from cheema import (
 
 from . import cognito_service as svc
 from . import jwt_verifier, social
+from .client_ip import make_rate_limit_key
 from .config import get_settings
 from .email_limiter import EmailLimiter
 from .errors import error_code, to_http_error
@@ -101,7 +104,8 @@ class OtpVerifyIn(Model):
 
 
 class RefreshIn(Model):
-    username: str = field(min_len=1, max_len=128)
+    # Needed only when refresh token rotation is off (it goes into the SECRET_HASH).
+    username: str | None = None
     refresh_token: str = field(min_len=1)
 
 
@@ -211,7 +215,14 @@ def create_app() -> Cheema:
     # Bundled middlewares are ASGI-style: register *instances* with use_asgi().
     api.use_asgi(RequestIDMiddleware())
     api.use_asgi(TrustedHostMiddleware(list(settings.allowed_hosts)))
-    api.use_asgi(RateLimitMiddleware(max_requests=settings.rate_limit_per_minute, window_seconds=60))
+    api.use_asgi(
+        RateLimitMiddleware(
+            max_requests=settings.rate_limit_per_minute,
+            window_seconds=60,
+            # Count the real client, not the load balancer (see client_ip.py).
+            key_func=make_rate_limit_key(settings.trusted_proxy_hops),
+        )
+    )
     if settings.cors_origins:
         api.use_asgi(
             CORSMiddleware(
@@ -251,6 +262,8 @@ def create_app() -> Cheema:
 
     @api.post("/auth/refresh", tags=["login"])
     async def refresh(body: RefreshIn):
+        if not settings.refresh_token_rotation and not (body.username and len(body.username) <= 128):
+            raise HTTPError(400, "username is required")
         resp = await run_cognito(svc.refresh_tokens, body.username, body.refresh_token)
         return token_response(resp["AuthenticationResult"])
 
@@ -283,9 +296,13 @@ def create_app() -> Cheema:
     async def social_login(
         redirect_uri: str = Query(required=True),
         provider: str = Query(default="GoogleOIDC"),
+        client: str = Query(default="web"),
     ):
         if redirect_uri not in settings.allowed_redirect_uris:
             raise HTTPError(400, "redirect_uri is not allowed")
+        if client not in {"web", "native"}:
+            raise HTTPError(400, "client must be 'web' or 'native'")
+        native = client == "native"
         try:
             data = social.build_login_url(redirect_uri, provider)
         except ValueError:
@@ -293,8 +310,21 @@ def create_app() -> Cheema:
         binding = secrets.token_urlsafe(32)
         pending_logins.put(
             data["state"],
-            {"verifier": data["code_verifier"], "redirect_uri": redirect_uri, "binding": binding},
+            {
+                "verifier": data["code_verifier"],
+                "redirect_uri": redirect_uri,
+                "binding": binding,
+                "native": native,
+            },
         )
+        if native:
+            # A mobile app has no browser cookie jar to rely on: it keeps this secret
+            # itself and sends it back in X-Login-Binding. Only flows started this way
+            # accept the header, so a web flow can never be completed without its cookie.
+            return JSONResponse(
+                {"url": data["url"], "login_binding": binding},
+                headers=[(b"cache-control", b"no-store")],
+            )
         return JSONResponse(
             {"url": data["url"]},
             headers=[binding_cookie(data["state"], binding, 600), (b"cache-control", b"no-store")],
@@ -310,9 +340,13 @@ def create_app() -> Cheema:
         if pending is None:
             raise HTTPError(400, "Invalid or expired login state")
         # The state alone proves nothing: an attacker can start a login and send the
-        # callback link to someone else. Require the cookie set on the starting browser.
-        cookie = request.cookies.get(f"{cookie_prefix}{state}", "")
-        if not hmac.compare_digest(cookie.encode(), pending["binding"].encode()):
+        # callback link to someone else. Require the secret handed to whoever started it:
+        # a cookie for browsers, the X-Login-Binding header for native apps.
+        if pending["native"]:
+            presented = request.headers.get("x-login-binding", "")
+        else:
+            presented = request.cookies.get(f"{cookie_prefix}{state}", "")
+        if not hmac.compare_digest(presented.encode(), pending["binding"].encode()):
             raise HTTPError(400, "Invalid or expired login state")
         try:
             tokens = await asyncio.to_thread(
@@ -323,10 +357,10 @@ def create_app() -> Cheema:
         # /auth/refresh needs the internal username. The ID token came straight
         # from Cognito over TLS, as in token_response().
         claims = jwt.decode(tokens["id_token"], options={"verify_signature": False})
-        return JSONResponse(
-            {**tokens, "username": claims.get("cognito:username")},
-            headers=[binding_cookie(state, "", 0), (b"cache-control", b"no-store")],
-        )
+        headers = [(b"cache-control", b"no-store")]
+        if not pending["native"]:
+            headers.append(binding_cookie(state, "", 0))   # clear the one-time cookie
+        return JSONResponse({**tokens, "username": claims.get("cognito:username")}, headers=headers)
 
     # ---- password reset -------------------------------------------------- #
     @api.post("/auth/forgot-password", tags=["password"])

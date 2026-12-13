@@ -105,9 +105,26 @@ def respond_to_mfa(username: str, session: str, totp_code: str) -> dict[str, Any
     )
 
 
-def refresh_tokens(username: str, refresh_token: str) -> dict[str, Any]:
+def refresh_tokens(username: str | None, refresh_token: str) -> dict[str, Any]:
+    """Exchange a refresh token for new tokens.
+
+    With ``REFRESH_TOKEN_ROTATION=true`` the app client has rotation enabled, which
+    Cognito only allows through ``GetTokensFromRefreshToken``: it returns a new
+    refresh token and invalidates the one sent. Without rotation the older
+    ``REFRESH_TOKEN_AUTH`` flow is used, which needs the internal username for the
+    ``SECRET_HASH`` and returns no new refresh token.
+    """
+    settings = get_settings()
+    if settings.refresh_token_rotation:
+        return _client().get_tokens_from_refresh_token(
+            ClientId=settings.client_id,
+            ClientSecret=settings.client_secret,
+            RefreshToken=refresh_token,
+        )
+    if not username:
+        raise ValueError("username is required when refresh token rotation is off")
     return _client().initiate_auth(
-        ClientId=get_settings().client_id,
+        ClientId=settings.client_id,
         AuthFlow="REFRESH_TOKEN_AUTH",
         AuthParameters={
             "REFRESH_TOKEN": refresh_token,

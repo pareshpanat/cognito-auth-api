@@ -31,6 +31,8 @@ class Settings:
     cookie_secure: bool
     otp_max_sends: int
     otp_window_seconds: int
+    trusted_proxy_hops: int
+    refresh_token_rotation: bool
 
     @property
     def issuer(self) -> str:
@@ -77,4 +79,6 @@ def get_settings() -> Settings:
         cookie_secure=_bool(os.environ.get("COOKIE_SECURE"), default=True),
         otp_max_sends=int(os.environ.get("OTP_MAX_SENDS", "5")),
         otp_window_seconds=int(os.environ.get("OTP_WINDOW_SECONDS", "3600")),
+        trusted_proxy_hops=int(os.environ.get("TRUSTED_PROXY_HOPS", "0")),
+        refresh_token_rotation=_bool(os.environ.get("REFRESH_TOKEN_ROTATION"), default=False),
     )
