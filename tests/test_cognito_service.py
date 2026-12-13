@@ -6,7 +6,8 @@ real Cognito API model, and that the exact parameters we expect are sent.
 import pytest
 
 from app import cognito_service as svc
-from tests.helpers import CLIENT_ID, expected_secret_hash
+from app.config import get_settings
+from tests.helpers import CLIENT_ID, CLIENT_SECRET, expected_secret_hash
 
 EMAIL = "ada@example.com"
 # Cognito sessions are long opaque strings (the API model enforces a 20-char minimum).
@@ -234,3 +235,23 @@ def test_finish_totp_enrollment_does_not_enable_mfa_on_failure(cognito_stub):
     cognito_stub.add_response("verify_software_token", {"Status": "ERROR"})
     with pytest.raises(svc.TotpVerificationError):
         svc.finish_totp_enrollment("tok", "000000")
+
+
+def test_refresh_with_rotation_uses_get_tokens_from_refresh_token(cognito_stub, monkeypatch):
+    monkeypatch.setenv("REFRESH_TOKEN_ROTATION", "true")
+    get_settings.cache_clear()
+    cognito_stub.add_response(
+        "get_tokens_from_refresh_token",
+        {"AuthenticationResult": {"AccessToken": "a2", "IdToken": "i2", "RefreshToken": "r2", "ExpiresIn": 3600}},
+        {"ClientId": CLIENT_ID, "ClientSecret": CLIENT_SECRET, "RefreshToken": "r1"},
+    )
+    # No username and no SECRET_HASH: this API takes the client secret itself.
+    result = svc.refresh_tokens(None, "r1")
+    assert result["AuthenticationResult"]["RefreshToken"] == "r2"
+
+
+def test_refresh_without_rotation_needs_a_username(monkeypatch):
+    monkeypatch.setenv("REFRESH_TOKEN_ROTATION", "false")
+    get_settings.cache_clear()
+    with pytest.raises(ValueError):
+        svc.refresh_tokens(None, "r1")

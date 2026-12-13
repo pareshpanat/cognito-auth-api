@@ -4,7 +4,7 @@ import hashlib
 import hmac
 
 CLIENT_ID = "test-client-id"
-CLIENT_SECRET = "test-client-secret"
+CLIENT_SECRET = "test-client-secret-0123456789"
 
 
 def expected_secret_hash(username: str) -> str:

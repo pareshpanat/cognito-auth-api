@@ -23,7 +23,8 @@ import requests
 
 from .config import get_settings
 
-SUPPORTED_PROVIDERS = {"GoogleOIDC"}
+# Names of identity providers created in the user pool (see scripts/provision.py).
+SUPPORTED_PROVIDERS = {"GoogleOIDC", "SignInWithApple"}
 
 
 def make_pkce_pair() -> tuple[str, str]:

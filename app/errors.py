@@ -17,6 +17,8 @@ ERROR_MAP: dict[str, tuple[int, str]] = {
     "ExpiredCodeException": (400, "Verification code has expired"),
     "EnableSoftwareTokenMFAException": (400, "Invalid verification code"),  # wrong TOTP code at enrolment
     "NotAuthorizedException": (401, "Incorrect credentials or expired session"),
+    # A refresh token that rotation already used was sent again.
+    "RefreshTokenReuseException": (401, "Incorrect credentials or expired session"),
     "UserNotConfirmedException": (403, "Please confirm your email first"),
     "TooManyRequestsException": (429, "Too many requests, try again later"),
     "LimitExceededException": (429, "Attempt limit exceeded, try again later"),

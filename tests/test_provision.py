@@ -240,3 +240,139 @@ def test_cli_triggers_command_reads_the_arns_file(cognito, tmp_path):
     stubber.add_response("describe_user_pool", {"UserPool": {"Id": "pool"}})
     stubber.add_response("update_user_pool", {}, {"UserPoolId": "pool", "LambdaConfig": ANY})
     assert provision.main(["triggers", "--pool-id", "pool", "--arns-file", str(arns_file)], client=client) == 0
+
+
+def test_create_app_client_with_rotation_enables_it_and_drops_refresh_token_auth(cognito):
+    """Cognito rejects the REFRESH_TOKEN_AUTH flow on a client that rotates refresh tokens."""
+    client, stubber = cognito
+    stubber.add_response(
+        "create_user_pool_client",
+        {"UserPoolClient": {"ClientId": "cid", "ClientSecret": SECRET}},
+        {
+            "UserPoolId": "pool",
+            "ClientName": "backend",
+            "GenerateSecret": True,
+            "ExplicitAuthFlows": ["ALLOW_USER_PASSWORD_AUTH", "ALLOW_CUSTOM_AUTH"],
+            "PreventUserExistenceErrors": "ENABLED",
+            "EnableTokenRevocation": True,
+            "AccessTokenValidity": 60,
+            "IdTokenValidity": 60,
+            "RefreshTokenValidity": 30,
+            "TokenValidityUnits": {"AccessToken": "minutes", "IdToken": "minutes", "RefreshToken": "days"},
+            "RefreshTokenRotation": {"Feature": "ENABLED", "RetryGracePeriodSeconds": 10},
+        },
+    )
+    provision.create_app_client(client, "pool", rotate_refresh_tokens=True)
+
+
+def test_enable_social_login_keeps_refresh_token_rotation(cognito):
+    """update_user_pool_client resets omitted settings, which would silently turn rotation off."""
+    client, stubber = cognito
+    rotation = {"Feature": "ENABLED", "RetryGracePeriodSeconds": 10}
+    stubber.add_response(
+        "describe_user_pool_client",
+        {"UserPoolClient": {"UserPoolId": "pool", "ClientId": "cid", "RefreshTokenRotation": rotation}},
+        {"UserPoolId": "pool", "ClientId": "cid"},
+    )
+    stubber.add_response(
+        "update_user_pool_client",
+        {},
+        {
+            "UserPoolId": "pool",
+            "ClientId": "cid",
+            "RefreshTokenRotation": rotation,
+            "SupportedIdentityProviders": ["COGNITO", "GoogleOIDC"],
+            "CallbackURLs": ["myapp://auth/callback"],
+            "LogoutURLs": [],
+            "AllowedOAuthFlows": ["code"],
+            "AllowedOAuthFlowsUserPoolClient": True,
+            "AllowedOAuthScopes": ["openid", "email", "profile"],
+        },
+    )
+    provision.enable_social_login(client, "pool", "cid", ["myapp://auth/callback"], [])
+
+
+def test_add_apple_provider_uses_the_built_in_apple_type(cognito):
+    client, stubber = cognito
+    stubber.add_response(
+        "create_identity_provider",
+        {"IdentityProvider": {"ProviderName": "SignInWithApple"}},
+        {
+            "UserPoolId": "pool",
+            "ProviderName": "SignInWithApple",
+            "ProviderType": "SignInWithApple",
+            "ProviderDetails": {
+                "client_id": "com.example.services",
+                "team_id": "TEAM123456",
+                "key_id": "KEY1234567",
+                "private_key": "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+                "authorize_scopes": "email name",
+            },
+            "AttributeMapping": {"email": "email", "name": "name", "username": "sub"},
+        },
+    )
+    provision.add_apple_provider(
+        client,
+        "pool",
+        "com.example.services",
+        "TEAM123456",
+        "KEY1234567",
+        "-----BEGIN PRIVATE KEY-----\nabc\n-----END PRIVATE KEY-----",
+    )
+
+
+def test_cli_apple_command_reads_the_key_from_a_file(cognito, tmp_path, capsys):
+    client, stubber = cognito
+    key_file = tmp_path / "AuthKey.p8"
+    key_file.write_text("PRIVATE-KEY-CONTENT")
+    stubber.add_response(
+        "create_identity_provider",
+        {"IdentityProvider": {"ProviderName": "SignInWithApple"}},
+        {
+            "UserPoolId": "pool",
+            "ProviderName": "SignInWithApple",
+            "ProviderType": "SignInWithApple",
+            "ProviderDetails": {
+                "client_id": "svc",
+                "team_id": "T",
+                "key_id": "K",
+                "private_key": "PRIVATE-KEY-CONTENT",
+                "authorize_scopes": "email name",
+            },
+            "AttributeMapping": ANY,
+        },
+    )
+    argv = ["apple", "--pool-id", "pool", "--services-id", "svc", "--team-id", "T", "--key-id", "K",
+            "--private-key-file", str(key_file)]
+    assert provision.main(argv, client=client) == 0
+    assert "SignInWithApple" in capsys.readouterr().out
+    assert "PRIVATE-KEY-CONTENT" not in capsys.readouterr().out
+
+
+def test_cli_social_command_can_enable_several_providers(cognito):
+    client, stubber = cognito
+    stubber.add_response("describe_user_pool_client", {"UserPoolClient": {"UserPoolId": "pool", "ClientId": "cid"}})
+    stubber.add_response(
+        "update_user_pool_client",
+        {},
+        {
+            "UserPoolId": "pool",
+            "ClientId": "cid",
+            "SupportedIdentityProviders": ["COGNITO", "GoogleOIDC", "SignInWithApple"],
+            "CallbackURLs": ["myapp://auth/callback"],
+            "LogoutURLs": [],
+            "AllowedOAuthFlows": ["code"],
+            "AllowedOAuthFlowsUserPoolClient": True,
+            "AllowedOAuthScopes": ["openid", "email", "profile"],
+        },
+    )
+    argv = ["social", "--pool-id", "pool", "--client-id", "cid", "--callback", "myapp://auth/callback",
+            "--provider", "GoogleOIDC", "--provider", "SignInWithApple"]
+    assert provision.main(argv, client=client) == 0
+
+
+def test_cli_client_command_can_turn_on_rotation(cognito, capsys):
+    client, stubber = cognito
+    stubber.add_response("create_user_pool_client", {"UserPoolClient": {"ClientId": "cid", "ClientSecret": SECRET}})
+    assert provision.main(["client", "--pool-id", "pool", "--rotate-refresh-tokens"], client=client) == 0
+    assert "COGNITO_CLIENT_ID = cid" in capsys.readouterr().out
